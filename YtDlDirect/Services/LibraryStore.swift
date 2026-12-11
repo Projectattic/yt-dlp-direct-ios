@@ -7,6 +7,7 @@ import Observation
 @Observable
 final class LibraryStore {
     private(set) var items: [MediaItem] = []
+    private(set) var groups: [LibraryGroup] = []
     private(set) var isLoading = false
     private(set) var customFolderURL: URL?
     var lastError: String?
@@ -122,7 +123,7 @@ final class LibraryStore {
         let base = Self.safeFileName(preferredName)
         var destination = folder.appendingPathComponent(base).appendingPathExtension(ext)
         var n = 2
-        while fm.fileExists(atPath: destination.path) {
+        while fm.fileExists(atPath: destination.path) || database[destination.lastPathComponent] != nil {
             destination = folder.appendingPathComponent("\(base) (\(n))").appendingPathExtension(ext)
             n += 1
         }
@@ -172,27 +173,55 @@ final class LibraryStore {
         let database = database
         let thumbs = thumbnailsURL
         do {
-            items = try await Task.detached(priority: .userInitiated) {
+            let scanned = try await Task.detached(priority: .userInitiated) {
                 try Self.scan(folder: folder, database: database, thumbnails: thumbs)
             }.value
+            items = scanned.items
+            groups = scanned.groups
             if customFolderURL != nil || lastError?.hasPrefix("Couldn't read") == true { lastError = nil }
         } catch {
             lastError = "Couldn't read the download folder: \(error.localizedDescription)"
         }
     }
 
-    nonisolated private static func scan(folder: URL, database: [String: StoredInfo], thumbnails: URL) throws -> [MediaItem] {
+    var ungroupedItems: [MediaItem] { items.filter { $0.group == nil } }
+
+    func items(in group: LibraryGroup) -> [MediaItem] { items.filter { $0.group == group.name } }
+
+    /// Folders that are never treated as groups.
+    nonisolated private static let ignoredFolders: Set<String> = ["Inbox"]
+
+    /// Media files at the top of the download folder, plus each sub-folder as a group.
+    nonisolated private static func scan(folder: URL, database: [String: StoredInfo], thumbnails: URL) throws
+        -> (items: [MediaItem], groups: [LibraryGroup]) {
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])
+        var items = scanFiles(entries, group: nil, database: database, thumbnails: thumbnails)
+        var groups: [LibraryGroup] = []
+        for entry in entries {
+            let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            guard isDir, !ignoredFolders.contains(entry.lastPathComponent) else { continue }
+            let name = entry.lastPathComponent
+            groups.append(LibraryGroup(name: name, url: entry))
+            let inside = (try? FileManager.default.contentsOfDirectory(
+                at: entry, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+            items += scanFiles(inside, group: name, database: database, thumbnails: thumbnails)
+        }
+        groups.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return (items.sorted { $0.dateAdded > $1.dateAdded }, groups)
+    }
+
+    nonisolated private static func scanFiles(_ files: [URL], group: String?,
+                                              database: [String: StoredInfo], thumbnails: URL) -> [MediaItem] {
         let video: Set<String> = ["mp4", "m4v", "mov", "mkv", "webm"]
         let audio: Set<String> = ["m4a", "mp3", "aac", "opus", "ogg", "flac", "wav"]
-        let keys: [URLResourceKey] = [.fileSizeKey, .creationDateKey, .contentModificationDateKey]
-        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys,
-                                                                 options: [.skipsHiddenFiles])
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .creationDateKey, .contentModificationDateKey]
         var items: [MediaItem] = []
         for file in files {
             let ext = file.pathExtension.lowercased()
             let kind: MediaKind
             if video.contains(ext) { kind = .video } else if audio.contains(ext) { kind = .audio } else { continue }
-            let values = try? file.resourceValues(forKeys: Set(keys))
+            let values = try? file.resourceValues(forKeys: keys)
             let info = database[file.lastPathComponent]
             let thumb = info?.thumbnailFile.map { thumbnails.appendingPathComponent($0) }
             items.append(MediaItem(
@@ -201,10 +230,97 @@ final class LibraryStore {
                 info: info,
                 thumbnailURL: thumb,
                 fileSize: values?.fileSize.map { Int64($0) },
-                dateAdded: info?.downloadedAt ?? values?.creationDate ?? values?.contentModificationDate ?? .distantPast
+                dateAdded: info?.downloadedAt ?? values?.creationDate ?? values?.contentModificationDate ?? .distantPast,
+                group: group
             ))
         }
-        return items.sorted { $0.dateAdded > $1.dateAdded }
+        return items
+    }
+
+    // MARK: Groups
+
+    /// Creates an empty group (a folder) with a unique name.
+    @discardableResult
+    func createGroup(named raw: String) throws -> LibraryGroup {
+        let fm = FileManager.default
+        var base = Self.safeFileName(raw)
+        if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { base = "New group" }
+        var url = folderURL.appendingPathComponent(base, isDirectory: true)
+        var n = 2
+        while fm.fileExists(atPath: url.path) {
+            url = folderURL.appendingPathComponent("\(base) \(n)", isDirectory: true)
+            n += 1
+        }
+        try fm.createDirectory(at: url, withIntermediateDirectories: false)
+        let group = LibraryGroup(name: url.lastPathComponent, url: url)
+        groups.append(group)
+        groups.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return group
+    }
+
+    /// Moves files into a group, or back to the top level when `group` is nil.
+    func move(_ moving: [MediaItem], to group: LibraryGroup?) {
+        let fm = FileManager.default
+        let target = group?.url ?? folderURL
+        var failed: [String] = []
+        for item in moving where item.group != group?.name {
+            let ext = item.url.pathExtension
+            let base = item.url.deletingPathExtension().lastPathComponent
+            var destination = target.appendingPathComponent(item.fileName)
+            var n = 2
+            while fm.fileExists(atPath: destination.path) {
+                destination = target.appendingPathComponent("\(base) (\(n))").appendingPathExtension(ext)
+                n += 1
+            }
+            do {
+                try fm.moveItem(at: item.url, to: destination)
+            } catch {
+                failed.append(item.title)
+                continue
+            }
+            if destination.lastPathComponent != item.fileName,
+               let info = database.removeValue(forKey: item.fileName) {
+                database[destination.lastPathComponent] = info
+            }
+        }
+        saveDatabase()
+        if !failed.isEmpty { lastError = "Couldn't move: \(failed.joined(separator: ", "))" }
+        refresh()
+    }
+
+    func renameGroup(_ group: LibraryGroup, to raw: String) {
+        let name = Self.safeFileName(raw)
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, name != group.name else { return }
+        let destination = folderURL.appendingPathComponent(name, isDirectory: true)
+        guard !FileManager.default.fileExists(atPath: destination.path) else {
+            lastError = "There's already a group called “\(name)”."
+            return
+        }
+        do {
+            try FileManager.default.moveItem(at: group.url, to: destination)
+        } catch {
+            lastError = "Couldn't rename “\(group.name)”: \(error.localizedDescription)"
+        }
+        refresh()
+    }
+
+    /// Removes a group. Its videos either go back to the top level or are deleted too.
+    func deleteGroup(_ group: LibraryGroup, deleteVideos: Bool) {
+        let contained = items(in: group)
+        if deleteVideos {
+            for item in contained { delete(item) }
+        } else {
+            move(contained, to: nil)
+        }
+        // Remove the folder only if nothing else (non-media files) is left in it.
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: group.url.path))?
+            .filter { !$0.hasPrefix(".") } ?? []
+        if remaining.isEmpty {
+            try? FileManager.default.removeItem(at: group.url)
+        } else {
+            lastError = "“\(group.name)” still contains other files, so the folder was kept."
+        }
+        refresh()
     }
 
     // MARK: Deleting

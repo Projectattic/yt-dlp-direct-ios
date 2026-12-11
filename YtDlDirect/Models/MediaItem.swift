@@ -30,6 +30,8 @@ struct MediaItem: Identifiable, Hashable {
     let thumbnailURL: URL?
     let fileSize: Int64?
     let dateAdded: Date
+    /// The group (sub-folder of the download folder) it's in; nil when ungrouped.
+    var group: String? = nil
 
     var title: String { info?.title ?? url.deletingPathExtension().lastPathComponent }
     var channel: String? { info?.channel }
@@ -52,4 +54,12 @@ struct MediaItem: Identifiable, Hashable {
         let h = total / 3600, m = (total % 3600) / 60, s = total % 60
         return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
     }
+}
+
+/// A group of downloads: a real sub-folder of the download folder, so it also
+/// shows up as a folder in VLC and the Files app.
+struct LibraryGroup: Identifiable, Hashable {
+    let name: String
+    let url: URL
+    var id: String { name }
 }
