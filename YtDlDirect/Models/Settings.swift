@@ -45,6 +45,8 @@ struct AppSettings: Codable, Equatable {
     var keepScreenAwake = true
     var rateLimit = ""
     var forceIPv4 = false
+    /// How many downloads run at the same time.
+    var maxConcurrentDownloads = 3
 
     init() {}
 
@@ -65,6 +67,7 @@ struct AppSettings: Codable, Equatable {
         keepScreenAwake = v(.keepScreenAwake, d.keepScreenAwake)
         rateLimit = v(.rateLimit, d.rateLimit)
         forceIPv4 = v(.forceIPv4, d.forceIPv4)
+        maxConcurrentDownloads = min(max(v(.maxConcurrentDownloads, d.maxConcurrentDownloads), 1), 6)
     }
 }
 

@@ -1,7 +1,8 @@
 import Foundation
 
-/// Owns the embedded Python interpreter and runs `ytdl_bridge` actions on a
-/// dedicated background queue, one at a time.
+/// Owns the embedded Python interpreter and runs `ytdl_bridge` actions on
+/// background threads. Several downloads can run at once: each call takes
+/// Python's GIL, which Python releases while waiting on the network.
 final class PythonRuntime: @unchecked Sendable {
     static let shared = PythonRuntime()
 
@@ -22,7 +23,9 @@ final class PythonRuntime: @unchecked Sendable {
         }
     }
 
-    private let queue = DispatchQueue(label: "dk.benjy.ytdldirect.python", qos: .userInitiated)
+    private let workers = DispatchQueue(label: "dk.benjy.ytdldirect.python",
+                                        qos: .userInitiated, attributes: .concurrent)
+    private let startLock = NSLock()
     private var started = false
 
     /// Writable folder where yt-dlp and certifi are installed (and updated).
@@ -47,7 +50,7 @@ final class PythonRuntime: @unchecked Sendable {
     /// Runs `ytdl_bridge.main` with `action` plus `payload`, returning the decoded result.
     func run(action: String, payload: [String: Any] = [:]) async throws -> [String: Any] {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async {
+            workers.async {
                 do {
                     try self.startIfNeeded()
                     continuation.resume(returning: try self.runSync(action: action, payload: payload))
@@ -58,9 +61,11 @@ final class PythonRuntime: @unchecked Sendable {
         }
     }
 
-    // MARK: - Queue-only
+    // MARK: - Worker threads
 
     private func startIfNeeded() throws {
+        startLock.lock()
+        defer { startLock.unlock() }
         guard !started else { return }
         guard let resources = Bundle.main.resourceURL else { throw RuntimeError.missingPython }
         let home = resources.appendingPathComponent("python")

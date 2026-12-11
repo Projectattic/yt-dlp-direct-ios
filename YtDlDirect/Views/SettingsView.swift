@@ -65,6 +65,8 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Stepper("Simultaneous downloads: \(settingsStore.settings.maxConcurrentDownloads)",
+                            value: $settingsStore.settings.maxConcurrentDownloads, in: 1...6)
                     Toggle("Allow playlists", isOn: $settingsStore.settings.allowPlaylists)
                     Toggle("Auto-fill copied YouTube links", isOn: $settingsStore.settings.autoPasteLinks)
                     Toggle("Keep screen on while downloading", isOn: $settingsStore.settings.keepScreenAwake)
@@ -78,7 +80,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Downloads")
                 } footer: {
-                    Text("iOS pauses apps shortly after you leave them, so keep the app open for long downloads. Playlist and channel links add each video to the queue. Force IPv4 can help if downloads are slow on mobile data.")
+                    Text("iOS pauses apps shortly after you leave them, so keep the app open for long downloads. Playlist and channel links add each video to the queue. Three or four simultaneous downloads is usually the sweet spot; more can trigger YouTube's rate limits. Force IPv4 can help if downloads are slow on mobile data.")
                 }
 
                 Section("About") {
@@ -89,6 +91,9 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .onChange(of: settingsStore.settings.maxConcurrentDownloads) { _, _ in
+                downloads.processQueue() // start waiting downloads if the limit went up
+            }
             .fileImporter(isPresented: $showFolderPicker, allowedContentTypes: [.folder]) { result in
                 if case .success(let url) = result { library.setCustomFolder(url) }
             }

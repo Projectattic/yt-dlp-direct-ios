@@ -9,9 +9,7 @@ struct DownloadView: View {
     @State private var lastPasteboardChange = -1
     @FocusState private var linkFocused: Bool
 
-    private var links: [String] {
-        appState.linkText.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
-    }
+    private var links: [String] { LinkExtractor.links(in: appState.linkText) }
 
     var body: some View {
         @Bindable var appState = appState
@@ -22,15 +20,22 @@ struct DownloadView: View {
                 setupSection
 
                 Section {
-                    TextField("Paste a YouTube link", text: $appState.linkText, axis: .vertical)
-                        .lineLimit(1...5)
+                    TextField("Paste one or more YouTube links", text: $appState.linkText, axis: .vertical)
+                        .lineLimit(1...6)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .focused($linkFocused)
                     HStack {
                         Button {
-                            if let text = UIPasteboard.general.string {
+                            let pasteboard = UIPasteboard.general
+                            var found = (pasteboard.urls ?? []).map(\.absoluteString)
+                            if let text = pasteboard.string { found += LinkExtractor.links(in: text) }
+                            var seen = Set<String>()
+                            let unique = found.filter { seen.insert($0).inserted }
+                            if !unique.isEmpty {
+                                appState.linkText = unique.joined(separator: "\n")
+                            } else if let text = pasteboard.string {
                                 appState.linkText = text.trimmingCharacters(in: .whitespacesAndNewlines)
                             }
                         } label: {
@@ -45,7 +50,11 @@ struct DownloadView: View {
                         }
                     }
                 } header: {
-                    Text("Link")
+                    Text("Links")
+                } footer: {
+                    if links.count > 1 {
+                        Text("\(links.count) links: they'll download \(min(settingsStore.settings.maxConcurrentDownloads, links.count)) at a time.")
+                    }
                 }
 
                 Section {
@@ -67,7 +76,8 @@ struct DownloadView: View {
                         downloads.enqueue(links: links)
                         appState.linkText = ""
                     } label: {
-                        Label("Download", systemImage: "arrow.down.circle.fill")
+                        Label(links.count > 1 ? "Download \(links.count) videos" : "Download",
+                              systemImage: "arrow.down.circle.fill")
                             .font(.headline)
                             .frame(maxWidth: .infinity)
                     }
@@ -81,7 +91,9 @@ struct DownloadView: View {
                 }
 
                 if !downloads.activeJobs.isEmpty {
-                    Section("Downloading") {
+                    Section(downloads.queuedJobCount > 0
+                            ? "Downloading \(downloads.runningJobCount) · \(downloads.queuedJobCount) waiting"
+                            : "Downloading") {
                         ForEach(downloads.activeJobs) { job in
                             JobRow(job: job)
                         }
@@ -146,20 +158,26 @@ struct DownloadView: View {
         }
     }
 
-    /// Fills in a YouTube link copied elsewhere. Only reads the clipboard when it changed.
+    /// Fills in YouTube links copied elsewhere, including several at once (e.g. a
+    /// batch of browser tabs copied on a Mac and sent over Universal Clipboard).
+    /// Only reads the clipboard when it has changed.
     private func autoFillFromClipboard() {
         guard settingsStore.settings.autoPasteLinks else { return }
         let pasteboard = UIPasteboard.general
         guard pasteboard.changeCount != lastPasteboardChange else { return }
         lastPasteboardChange = pasteboard.changeCount
-        guard pasteboard.hasURLs || pasteboard.hasStrings,
-              let text = pasteboard.string?.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-        let lower = text.lowercased()
-        guard lower.contains("youtube.com/") || lower.contains("youtu.be/"),
-              !text.contains("\n"), text != appState.linkText else { return }
-        // Don't offer a link that's already queued or was just downloaded.
-        guard !downloads.jobs.contains(where: { $0.link == text }) else { return }
-        appState.linkText = text
+        guard pasteboard.hasURLs || pasteboard.hasStrings else { return }
+
+        var found: [String] = []
+        if let urls = pasteboard.urls { found += urls.map(\.absoluteString) }
+        if let text = pasteboard.string { found += LinkExtractor.links(in: text) }
+        // Leave out anything already queued or just downloaded.
+        let known = Set(downloads.jobs.map(\.link))
+        var seen = Set<String>()
+        let fresh = found.filter { LinkExtractor.isYouTube($0) && !known.contains($0) && seen.insert($0).inserted }
+        guard !fresh.isEmpty else { return }
+        let text = fresh.joined(separator: "\n")
+        if text != appState.linkText { appState.linkText = text }
     }
 }
 

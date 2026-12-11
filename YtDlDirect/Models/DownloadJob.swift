@@ -91,3 +91,29 @@ final class DownloadJob: Identifiable {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
+
+/// Finds links in pasted text: one per line, comma-separated, or mixed in with
+/// page titles (as when several browser tabs are copied at once). Keeps order
+/// and drops duplicates.
+enum LinkExtractor {
+    private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+    static func links(in text: String) -> [String] {
+        guard let detector else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        var seen = Set<String>()
+        var result: [String] = []
+        for match in detector.matches(in: text, range: range) {
+            guard let url = match.url, let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else { continue }
+            let link = url.absoluteString
+            if seen.insert(link).inserted { result.append(link) }
+        }
+        return result
+    }
+
+    static func isYouTube(_ link: String) -> Bool {
+        guard let host = URL(string: link)?.host?.lowercased() else { return false }
+        return host == "youtu.be" || host == "youtube.com" || host.hasSuffix(".youtube.com")
+    }
+}

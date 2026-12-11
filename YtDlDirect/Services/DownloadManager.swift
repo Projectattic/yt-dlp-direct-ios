@@ -22,7 +22,8 @@ final class DownloadManager {
     private let python = PythonRuntime.shared
     private let library: LibraryStore
     private let settingsStore: SettingsStore
-    private var isProcessing = false
+    private var runningCount = 0
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var cancelFiles: [UUID: URL] = [:]
 
     init(library: LibraryStore, settings: SettingsStore) {
@@ -31,6 +32,8 @@ final class DownloadManager {
     }
 
     var activeJobs: [DownloadJob] { jobs.filter(\.isActive) }
+    var runningJobCount: Int { jobs.filter { $0.state == .running }.count }
+    var queuedJobCount: Int { jobs.filter { $0.state == .queued }.count }
     var finishedJobs: [DownloadJob] { jobs.filter { !$0.isActive } }
 
     // MARK: - yt-dlp setup
@@ -119,7 +122,10 @@ final class DownloadManager {
 
     func enqueue(links: [String]) {
         let settings = settingsStore.settings
-        for link in links {
+        // Skip links that are already waiting or downloading.
+        let pending = Set(jobs.filter(\.isActive).map(\.link))
+        var seen = Set<String>()
+        for link in links where !pending.contains(link) && seen.insert(link).inserted {
             jobs.append(DownloadJob(link: link, mode: settings.mode, quality: settings.videoQuality))
         }
         processQueue()
@@ -155,34 +161,58 @@ final class DownloadManager {
         jobs.removeAll { !$0.isActive }
     }
 
-    private func processQueue() {
-        guard !isProcessing, setup == .ready else { return }
-        isProcessing = true
-        Task {
-            var background: UIBackgroundTaskIdentifier = .invalid
-            background = UIApplication.shared.beginBackgroundTask(withName: "downloads") {
-                // Out of background time: stop cleanly rather than being killed mid-write.
-                for file in self.cancelFiles.values {
-                    FileManager.default.createFile(atPath: file.path, contents: nil)
-                }
-                UIApplication.shared.endBackgroundTask(background)
-                background = .invalid
-            }
-            UIApplication.shared.isIdleTimerDisabled = settingsStore.settings.keepScreenAwake
-
-            while let job = jobs.first(where: { $0.state == .queued }) {
+    /// Starts queued downloads until the configured number are running.
+    /// Call again whenever a download ends or the limit changes.
+    func processQueue() {
+        guard setup == .ready else { return }
+        let limit = min(max(settingsStore.settings.maxConcurrentDownloads, 1), 6)
+        while runningCount < limit, let job = jobs.first(where: { $0.state == .queued }) {
+            job.state = .running // claim it now so it isn't started twice
+            runningCount += 1
+            beginBackgroundWork()
+            Task {
                 await run(job)
+                runningCount -= 1
+                processQueue()
+                endBackgroundWorkIfIdle()
             }
+        }
+    }
 
-            UIApplication.shared.isIdleTimerDisabled = false
-            if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
-            isProcessing = false
+    /// Asks iOS for extra time if the app is sent to the background mid-download,
+    /// and keeps the screen awake while anything is downloading.
+    private func beginBackgroundWork() {
+        UIApplication.shared.isIdleTimerDisabled = settingsStore.settings.keepScreenAwake
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "downloads") { [weak self] in
+            // Out of background time: stop cleanly rather than being killed mid-write.
+            guard let self else { return }
+            for file in self.cancelFiles.values {
+                FileManager.default.createFile(atPath: file.path, contents: nil)
+            }
+            UIApplication.shared.endBackgroundTask(self.backgroundTask)
+            self.backgroundTask = .invalid
+        }
+    }
+
+    private func endBackgroundWorkIfIdle() {
+        guard runningCount == 0, !jobs.contains(where: { $0.state == .queued }) else { return }
+        UIApplication.shared.isIdleTimerDisabled = false
+        if backgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
         }
     }
 
     // MARK: - One download
 
     private func run(_ job: DownloadJob) async {
+        // Cancelled in the moment between being claimed and starting.
+        if job.phase == "Cancelling…" {
+            job.state = .cancelled
+            job.phase = "Cancelled"
+            return
+        }
         job.state = .running
         job.phase = "Getting video info…"
         job.fraction = nil
