@@ -20,10 +20,10 @@ struct LibraryView: View {
 
     private var searching: Bool { !search.trimmingCharacters(in: .whitespaces).isEmpty }
 
-    /// Ungrouped videos normally; every match (grouped or not) while searching.
+    /// Every video, grouped or not.
     private var visibleItems: [MediaItem] {
         let q = search.trimmingCharacters(in: .whitespaces)
-        return (q.isEmpty ? library.ungroupedItems : library.items)
+        return library.items
             .filter { item in
                 switch filter {
                 case .all: true
@@ -99,22 +99,29 @@ struct LibraryView: View {
                 } header: {
                     Text("Groups")
                 } footer: {
-                    Text("Drag a video onto a group to move it there, or onto another video to start a new group.")
+                    Text("Drag a video onto a group to move it there, or onto another video to start a new group. Grouped videos stay in the list below too.")
                 }
             }
 
             Section {
                 ForEach(visibleItems) { item in
                     if selecting {
-                        MediaRow(item: item, showGroup: searching)
+                        MediaRow(item: item, showGroup: true)
                     } else {
-                        LibraryItemRow(item: item, showGroup: searching,
+                        LibraryItemRow(item: item, showGroup: true,
                                        onDelete: { pendingDelete = item },
                                        onNewGroup: { groupRequest = .newGroup($0) },
                                        onDetails: { detailItem = $0 })
                             .dropDestination(for: String.self) { paths, _ in
                                 // Dropping a video onto another one starts a new group with both.
+                                // Dropping onto a video that's already grouped adds to that group instead.
                                 let dropped = items(forPaths: paths).filter { $0.url != item.url }
+                                if let name = item.group, let group = library.groups.first(where: { $0.name == name }) {
+                                    let moving = dropped.filter { $0.group != name }
+                                    guard !moving.isEmpty else { return false }
+                                    library.move(moving, to: group)
+                                    return true
+                                }
                                 guard !dropped.isEmpty else { return false }
                                 groupRequest = .newGroup([item] + dropped)
                                 return true
@@ -124,7 +131,7 @@ struct LibraryView: View {
             } header: {
                 VStack(alignment: .leading, spacing: 6) {
                     if !library.groups.isEmpty && !searching && !selecting {
-                        Text("Not in a group")
+                        Text("All videos")
                     }
                     Picker("Filter", selection: $filter) {
                         ForEach(Filter.allCases) { Text($0.rawValue).tag($0) }

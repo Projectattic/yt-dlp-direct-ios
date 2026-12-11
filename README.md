@@ -33,7 +33,7 @@ link ─▶ yt-dlp (embedded Python 3.14)          ─▶ AVFoundation          
 * **Library details** (titles, channels, upload dates, thumbnails) are kept in the app's own storage, so the download folder only ever contains the media files.
 * **Playlists and channels** are expanded, and each video is added to the queue.
 * **Several at once:** paste a batch of links (e.g. browser tabs copied on a Mac). They download in parallel, 3 at a time by default, which you can change in Settings.
-* **Groups** in the Library are real folders inside the download folder, so VLC and Files see them too. Drag a video onto a group to move it there, drag it onto another video to start a new group, or use **Select** to move many at once.
+* **Groups** in the Library are real folders inside the download folder, so VLC and Files see them too. Drag a video onto a group to move it there, drag it onto another video to start a new group, or use **Select** to move many at once. The Library list still shows every video, with its group under the title.
 
 ## Limits
 
